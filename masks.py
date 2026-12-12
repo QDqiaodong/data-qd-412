@@ -1,4 +1,5 @@
-"""Versioned scientific quality masks with atomic edits, published sets and claims.
+"""Versioned scientific quality masks with atomic edits, published sets,
+claims, streaming audits and online retirement.
 
 A ``publish`` freezes an ordered-by-name set of exact historical mask
 versions under a monotonically increasing publish number.  ``claim`` hands
@@ -7,10 +8,20 @@ distinct across the groups of one request and across all requests sharing a
 publish number.  Successful claims are recorded by request id so a retried
 request (even after reopening the database or after a newer publish) returns
 the originally committed result.
+
+``audit`` streams a closed ``[first, last]`` revision range (at most 1024
+versions) from one committed view and copies that view into a private spill
+file, so a paused auditor is unaffected by later retirement and holds no
+SQLite read transaction.  ``retire`` atomically removes queryable revisions
+up to ``through`` while always retaining the current head and every version
+referenced by a successful publish.
 """
 from contextlib import closing, contextmanager
 import json
+import os
 import sqlite3
+import struct
+import tempfile
 
 
 class Conflict(ValueError):
@@ -21,6 +32,11 @@ _NAME_MAX = 64
 _GROUPS_MAX = 32
 _NAMES_PER_GROUP_MAX = 32
 _REQUEST_ID_MAX = 64
+_AUDIT_VERSIONS_MAX = 1024
+# One spill record: unsigned 64-bit version followed by the BLOB length
+# (unsigned 32-bit), then the fixed-width little-endian bitmap bytes.
+_AUDIT_FRAME_HEADER = struct.Struct('<QI')
+_AUDIT_SPILL_BUFFER = 1 << 16
 
 
 def _valid_name(name):
@@ -107,6 +123,147 @@ def _lexicographic_assignment(group_masks, occupied, size):
     return tuple(assignment)
 
 
+class AuditIterator:
+    """Streaming, snapshot-pinned iterator over one closed revision range.
+
+    The first ``next()`` selects a single committed view inside one read
+    transaction, verifies that every version of ``[first, last]`` is still
+    present and queryable, and copies the whole range into a private anonymous
+    spill file.  The SQLite connection is released before the first record is
+    returned, so a caller that pauses after the first item holds no database
+    read mark: retirement, later edits and a zero-wait WAL truncate can all
+    proceed in other processes.  Once the first record has been delivered the
+    spill is the authoritative view, so later retirement cannot change what
+    this audit returns.
+
+    Records are read back one width-sized bitmap at a time; the iterator never
+    materialises the range in the Python heap.  The spill is an anonymous
+    temporary file (unlinked as soon as created), so ``close``/exhaustion and
+    abnormal process exit all release the storage without caller cleanup and
+    leave no staging name in the database directory.
+    """
+
+    def __init__(self, store, name, first, last):
+        self._store = store
+        self._db_path = store.path
+        self.name = name
+        self.first = first
+        self.last = last
+        self._total = last - first + 1
+        self._spill = None
+        self._closed = False
+        self._delivered = 0
+
+    def __iter__(self):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _spill_dir(self):
+        directory = os.path.dirname(os.path.abspath(self._db_path))
+        return directory or None
+
+    def _materialize(self):
+        """Pin one committed view and copy it into the anonymous spill."""
+        # isolation_level=None keeps the driver out of transaction control so
+        # the explicit BEGIN below is the single read transaction for both
+        # the presence check and the byte copy (same WAL snapshot).
+        db = sqlite3.connect(self._db_path, timeout=5, isolation_level=None)
+        spill = None
+        try:
+            db.execute('PRAGMA busy_timeout=5000')
+            db.execute('BEGIN')
+            present = [
+                row[0]
+                for row in db.execute(
+                    'SELECT version FROM masks '
+                    'WHERE name=? AND version>=? AND version<=? '
+                    'ORDER BY version',
+                    (self.name, self.first, self.last),
+                )
+            ]
+            expected = list(range(self.first, self.last + 1))
+            if present != expected:
+                have = set(present)
+                missing = next(
+                    (version for version in expected if version not in have),
+                    self.first,
+                )
+                raise KeyError((self.name, missing))
+
+            spill = tempfile.TemporaryFile(
+                mode='w+b',
+                buffering=_AUDIT_SPILL_BUFFER,
+                prefix='.masks-audit-',
+                dir=self._spill_dir(),
+            )
+            for version, bitmap in db.execute(
+                'SELECT version, bits FROM masks '
+                'WHERE name=? AND version>=? AND version<=? '
+                'ORDER BY version',
+                (self.name, self.first, self.last),
+            ):
+                spill.write(_AUDIT_FRAME_HEADER.pack(version, len(bitmap)))
+                spill.write(bitmap)
+            spill.flush()
+            spill.seek(0)
+            self._spill = spill
+            spill = None  # ownership transferred to the iterator
+        finally:
+            if spill is not None:
+                spill.close()
+            db.close()
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        if self._spill is None:
+            # Any KeyError (or database error) leaves this iterator unstarted
+            # with all temporary resources released.
+            self._materialize()
+        header = self._spill.read(_AUDIT_FRAME_HEADER.size)
+        if len(header) != _AUDIT_FRAME_HEADER.size:
+            self.close()
+            raise StopIteration
+        version, length = _AUDIT_FRAME_HEADER.unpack(header)
+        bitmap = self._spill.read(length)
+        if len(bitmap) != length:
+            self.close()
+            raise RuntimeError('truncated audit spill record')
+        self._delivered += 1
+        if self._delivered >= self._total:
+            # The last bitmap is already an independent bytes object; release
+            # the spill before the final tuple reaches the caller.
+            self.close()
+        return version, bitmap
+
+    def close(self):
+        """Release the spill and every resource held by this audit.
+
+        Idempotent; safe to call before the first ``next`` or after
+        exhaustion.  The anonymous inode is reclaimed by the kernel even when
+        the audit process is killed without calling this.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        spill = self._spill
+        self._spill = None
+        if spill is not None:
+            spill.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
 class Masks:
     def __init__(self, path, size=256):
         if type(size) is not int or not 1 <= size <= 65536:
@@ -149,6 +306,90 @@ class Masks:
         with closing(self.connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
             yield Editor(db, self.size)
+
+    def audit(self, name, first, last):
+        """Open a streaming audit of versions ``first..last`` of one mask.
+
+        Returns a closeable iterator yielding ``(version, bitmap)`` in
+        increasing version order; each ``bitmap`` is the fixed-width
+        little-endian unsigned bitmap bytes for this store's width (bit 0 is
+        the least significant bit).  The committed view is selected on the
+        first ``next()``: if every version in the closed interval is not
+        present and queryable then the first ``next()`` raises ``KeyError``.
+        Parameter errors raise ``ValueError`` immediately.  At most 1024
+        versions may be audited in one call.
+
+        After the first record is delivered the audit keeps its own copied
+        view, so pausing or retiring the interval later cannot change the
+        bytes still to be delivered.
+        """
+        if not _valid_name(name):
+            raise ValueError('invalid mask name')
+        if type(first) is not int or first < 1:
+            raise ValueError('invalid audit first version')
+        if type(last) is not int or last < 1 or first > last:
+            raise ValueError('invalid audit last version')
+        if last - first + 1 > _AUDIT_VERSIONS_MAX:
+            raise ValueError('audit interval exceeds 1024 versions')
+        return AuditIterator(self, name, first, last)
+
+    def retire(self, name, through):
+        """Atomically retire queryable revisions of ``name`` up to ``through``.
+
+        The current head revision and every revision referenced by a
+        successfully committed publish are always retained.  Retired rows
+        disappear from new audits, ``intersection()`` and ``publish()``;
+        already-recorded claims keep replaying their stored result and audits
+        that have passed their first record keep delivering their pinned
+        view.  Returns the number of revisions newly retired by this call.
+
+        Serialised against concurrent publications by the SQLite writer lock:
+        a retire that commits first makes the referenced version unpublishable
+        (``KeyError``); a publish that commits first pins its reference.
+        """
+        if not _valid_name(name):
+            raise ValueError('invalid mask name')
+        if type(through) is not int or through < 1:
+            raise ValueError('invalid retire through version')
+
+        with closing(self.connect()) as db, db:
+            # One immediate write transaction makes the existence check, the
+            # pin computation and the deletes a single atomic commit and
+            # serialises us against concurrent publish/edit/retire writers.
+            db.execute('BEGIN IMMEDIATE')
+
+            if db.execute(
+                'SELECT 1 FROM masks WHERE name=? LIMIT 1', (name,)
+            ).fetchone() is None:
+                raise KeyError(name)
+
+            head = db.execute(
+                'SELECT MAX(version) FROM masks WHERE name=?', (name,)
+            ).fetchone()[0]
+
+            # Every successful publish freezes exact references; all of them
+            # stay queryable for claims and for the published combinations.
+            pinned = set()
+            for (refs_json,) in db.execute('SELECT refs FROM publishes'):
+                for ref_name, version in json.loads(refs_json):
+                    if ref_name == name:
+                        pinned.add(version)
+
+            candidates = [
+                version
+                for (version,) in db.execute(
+                    'SELECT version FROM masks '
+                    'WHERE name=? AND version<=? ORDER BY version',
+                    (name, through),
+                )
+                if version != head and version not in pinned
+            ]
+            if candidates:
+                db.executemany(
+                    'DELETE FROM masks WHERE name=? AND version=?',
+                    [(name, version) for version in candidates],
+                )
+            return len(candidates)
 
     def intersection(self, refs):
         if not 1 <= len(refs) <= 32:
